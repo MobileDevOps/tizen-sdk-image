@@ -1,0 +1,299 @@
+#!/bin/bash
+# Builds the Tizen web app in the current folder and packages it into a signed .wgt file for
+# Samsung Smart TVs and other Tizen devices.
+set -euo pipefail
+
+usage() {
+  cat <<'USAGE'
+Usage: tizen-build [options]
+
+Builds the Tizen web app in the current folder into a signed .wgt package.
+
+Options:
+  --build-cmd <command>  Command that builds the web app, for example "npm run build:tv"
+                         (default: the "build" script of package.json, if it exists)
+  --skip-install         Don't install the dependencies
+  --skip-build           Don't build the web app, package it as it is
+  --src <folder>         Folder with the config.xml of the app to package
+                         (default: the first of dist, build, out, www and the current
+                         folder with a Tizen config.xml)
+  --output <folder>      Folder for the .wgt file (default: the current folder)
+  --test-certificate     Sign with a new throwaway author certificate. Devices accept it
+                         only in the Tizen emulator, not on Samsung TVs.
+  -h, --help             Show this help
+
+Signing certificates, as environment variables:
+  TIZEN_AUTHOR_CERT            Path to the author certificate (.p12)
+  TIZEN_AUTHOR_CERT_BASE64     The author certificate as base64, instead of a path
+  TIZEN_AUTHOR_PASSWORD        Password of the author certificate
+  TIZEN_DISTRIBUTOR_CERT       Path to the distributor certificate (.p12)
+                               (default: the public Tizen distributor certificate)
+  TIZEN_DISTRIBUTOR_CERT_BASE64  The distributor certificate as base64, instead of a path
+  TIZEN_DISTRIBUTOR_PASSWORD   Password of the distributor certificate
+
+Examples:
+  tizen-build
+  tizen-build --build-cmd "npm run build:tizen" --src dist
+  tizen-build --test-certificate
+USAGE
+}
+
+step() { printf '\n==> %s\n' "$*"; }
+warn() { printf 'Warning: %s\n' "$*" >&2; }
+fail() { printf '\nError: %s\n' "$1" >&2; shift; [ $# -eq 0 ] || printf '  %s\n' "$@" >&2; exit 1; }
+
+build_cmd=""
+install=true
+build=true
+src=""
+output=""
+test_certificate=false
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --build-cmd) [ $# -gt 1 ] || fail "--build-cmd needs a command"; build_cmd="$2"; shift ;;
+    --skip-install) install=false ;;
+    --skip-build) build=false ;;
+    --src) [ $# -gt 1 ] || fail "--src needs a folder"; src="$2"; shift ;;
+    --output) [ $# -gt 1 ] || fail "--output needs a folder"; output="$2"; shift ;;
+    --test-certificate) test_certificate=true ;;
+    -h | --help) usage; exit 0 ;;
+    *) usage >&2; fail "Unknown option: $1" ;;
+  esac
+  shift
+done
+
+: "${TIZEN_SDK_HOME:?TIZEN_SDK_HOME is not set}"
+: "${TIZEN_SDK_DATA:?TIZEN_SDK_DATA is not set}"
+project="$PWD"
+output="$(realpath -m "${output:-$project}")"
+work="$(mktemp -d)"
+profiles="$TIZEN_SDK_DATA/profile/profiles.xml"
+created=()
+
+finish() {
+  local status=$?
+  # The profile contains the encrypted passwords of the certificates. Restore the profiles
+  # of the user, if there were any.
+  rm -f "$profiles"
+  [ ! -f "$work/profiles.xml" ] || mv "$work/profiles.xml" "$profiles"
+  rm -rf "$work"
+  # The container runs as root. Give the created files to the owner of the project, so
+  # that they can be changed and deleted on a Linux host.
+  local owner
+  owner="$(stat -c %u:%g "$project")"
+  if [ "$(id -u)" = "0" ] && [ "${owner%%:*}" != "0" ]; then
+    find "$project" -user 0 -exec chown -h "$owner" {} + 2> /dev/null || true
+    [ ${#created[@]} -eq 0 ] || chown -h "$owner" "${created[@]}" 2> /dev/null || true
+  fi
+  exit "$status"
+}
+trap finish EXIT
+
+# --- Check the certificates -------------------------------------------------------------
+
+# Writes a certificate from a path or base64 variable to a file and prints its path
+certificate_file() {
+  local name="$1" path_var="TIZEN_$1_CERT" base64_var="TIZEN_$1_CERT_BASE64"
+  if [ -n "${!base64_var:-}" ]; then
+    local file
+    file="$work/$(echo "$name" | tr '[:upper:]' '[:lower:]').p12"
+    printf '%s' "${!base64_var}" | base64 -d > "$file" 2> /dev/null \
+      || fail "$base64_var is not valid base64" "Create it with: base64 -w0 $(basename "$file")"
+    echo "$file"
+  elif [ -n "${!path_var:-}" ]; then
+    [ -f "${!path_var}" ] || fail "$path_var points to a missing file: ${!path_var}"
+    realpath "${!path_var}"
+  fi
+}
+
+# Fails if the password doesn't open the .p12 file. OpenSSL reads the password from the
+# environment, so that it doesn't show up in the process list.
+check_password() {
+  local file="$1" password_var="$2"
+  [ -n "${!password_var:-}" ] || fail "$password_var is not set" "It is the password of $file."
+  openssl pkcs12 -in "$file" -passin "env:$password_var" -noout 2> /dev/null \
+    || openssl pkcs12 -legacy -in "$file" -passin "env:$password_var" -noout 2> /dev/null \
+    || fail "$password_var doesn't open $file" "Check the password, and that the file is a .p12 certificate with a private key."
+}
+
+# Creates an author certificate of the Tizen Developers CA, the way "tizen certificate"
+# does. OpenSSL instead of "tizen certificate", whose certificates end on 2027-01-01.
+create_test_certificate() {
+  local ca_dir="$TIZEN_SDK_HOME/tools/certificate-generator/certificates/developer"
+  local ca_password
+  local ca_password error="Can't create the test certificate with the CA in $ca_dir"
+  # conf.ini has Windows line endings
+  ca_password="$(sed -n 's/^PASSWD_OF_ISSUER_FOR_DEV=//p' "$ca_dir/conf.ini" | tr -d '\r')"
+  openssl req -new -newkey rsa:2048 -nodes -subj "/CN=tizen-build test author" \
+    -keyout "$work/test.key" -out "$work/test.csr" 2> /dev/null || fail "$error"
+  openssl x509 -req -in "$work/test.csr" -days 365 -set_serial "0x$(openssl rand -hex 8)" \
+    -CA "$ca_dir/tizen-developer-ca.cer" -CAkey "$ca_dir/tizen-developer-ca-privatekey.pem" \
+    -passin "pass:$ca_password" -out "$work/test.crt" 2> /dev/null || fail "$error"
+  TIZEN_AUTHOR_PASSWORD="$(openssl rand -hex 16)"
+  export TIZEN_AUTHOR_PASSWORD
+  # 3DES instead of AES, because the Java 8 of the SDK can't read AES encrypted .p12 files
+  openssl pkcs12 -export -in "$work/test.crt" -inkey "$work/test.key" \
+    -certfile "$ca_dir/tizen-developer-ca.cer" -name author -out "$work/author.p12" \
+    -passout env:TIZEN_AUTHOR_PASSWORD -certpbe PBE-SHA1-3DES -keypbe PBE-SHA1-3DES -macalg sha1 || fail "$error"
+}
+
+if $test_certificate; then
+  [ -z "${TIZEN_AUTHOR_CERT:-}${TIZEN_AUTHOR_CERT_BASE64:-}" ] \
+    || fail "--test-certificate and TIZEN_AUTHOR_CERT can't be used together"
+  create_test_certificate
+  author_cert="$work/author.p12"
+else
+  author_cert="$(certificate_file AUTHOR)"
+  [ -n "$author_cert" ] || fail "No author certificate" \
+    "Set TIZEN_AUTHOR_CERT or TIZEN_AUTHOR_CERT_BASE64, and TIZEN_AUTHOR_PASSWORD." \
+    "Samsung TVs need the author and distributor certificate of the Samsung Certificate" \
+    "Manager of Tizen Studio. Use --test-certificate to sign with a throwaway certificate."
+  check_password "$author_cert" TIZEN_AUTHOR_PASSWORD
+fi
+
+distributor_cert="$(certificate_file DISTRIBUTOR)"
+distributor_ca=""
+if [ -n "$distributor_cert" ]; then
+  check_password "$distributor_cert" TIZEN_DISTRIBUTOR_PASSWORD
+else
+  # The public Tizen distributor certificate, the default of "tizen security-profiles add"
+  distributor_dir="$TIZEN_SDK_HOME/tools/certificate-generator/certificates/distributor"
+  distributor_cert="$distributor_dir/tizen-distributor-signer.p12"
+  distributor_ca="$distributor_dir/tizen-distributor-ca.cer"
+  TIZEN_DISTRIBUTOR_PASSWORD="tizenpkcs12passfordsigner"
+fi
+
+# --- Build ------------------------------------------------------------------------------
+
+if [ -f package.json ]; then
+  # Prints the value of a field of package.json, for example "scripts.build"
+  package_field() {
+    node -e 'let v = require(process.argv[1]); for (const k of process.argv[2].split(".")) v = v?.[k]; if (v === undefined) process.exit(1); console.log(v)' \
+      "$project/package.json" "$1"
+  }
+
+  # Lock files can be in a parent folder, if the project is part of a monorepo
+  root="$project"
+  while [ ! -f "$root/package-lock.json" ] && [ ! -f "$root/yarn.lock" ] && [ ! -f "$root/pnpm-lock.yaml" ]; do
+    if [ "$root" = "/" ]; then root="$project"; break; fi
+    root="$(dirname "$root")"
+  done
+  if [ -f "$root/pnpm-lock.yaml" ]; then pm="pnpm"
+  elif [ -f "$root/yarn.lock" ]; then pm="yarn"
+  else pm="npm"; fi
+
+  if $install && $build; then
+    step "Installing dependencies with $pm"
+    cd "$root"
+    case "$pm" in
+      npm) if [ -f package-lock.json ]; then npm ci; else npm install; fi ;;
+      # CI=true: pnpm must not ask before it replaces node_modules
+      pnpm) CI=true pnpm install --frozen-lockfile ;;
+      yarn)
+        if [[ "$(yarn --version)" == 1.* ]]; then yarn install --frozen-lockfile
+        else yarn install --immutable; fi ;;
+    esac
+    cd "$project"
+  fi
+
+  if $build && [ -z "$build_cmd" ] && package_field scripts.build > /dev/null; then
+    build_cmd="$pm run build"
+  fi
+fi
+
+if $build && [ -n "$build_cmd" ]; then
+  step "Building the app with: $build_cmd"
+  bash -c "$build_cmd"
+fi
+
+# --- Find the app -----------------------------------------------------------------------
+
+# A Tizen config.xml uses the namespace of the Tizen widget extensions
+is_tizen_app() { [ -f "$1/config.xml" ] && grep -q 'tizen.org/ns/widgets' "$1/config.xml"; }
+
+if [ -n "$src" ]; then
+  is_tizen_app "$src" || fail "No Tizen config.xml in $src"
+else
+  for folder in dist build out www .; do
+    if is_tizen_app "$folder"; then src="$folder"; break; fi
+  done
+  if [ -z "$src" ]; then
+    mapfile -t found < <(find . -name node_modules -prune -o -name .git -prune -o -name .buildResult -prune -o \
+      -maxdepth 4 -name config.xml -type f -exec grep -l 'tizen.org/ns/widgets' {} + 2> /dev/null | sort)
+    case ${#found[@]} in
+      0) fail "No Tizen config.xml in $project" \
+        "Run tizen-build in the root folder of your Tizen web app. With docker run, mount it with" \
+        "-v \"\$PWD:/home/mobiledevops/app\". Web framework apps need a config.xml in the build output." ;;
+      1) src="$(dirname "${found[0]}")" ;;
+      *) fail "More than one Tizen config.xml, choose the app with --src:" "${found[@]}" ;;
+    esac
+  fi
+fi
+src="$(realpath "$src")"
+
+# --- Package ----------------------------------------------------------------------------
+
+# Escapes a value for an XML attribute
+xml_escape() { local s="$1"; s="${s//&/&amp;}"; s="${s//</&lt;}"; s="${s//>/&gt;}"; s="${s//\"/&quot;}"; printf '%s' "$s"; }
+
+# The Tizen CLI on Linux keeps passwords in the desktop keyring, which doesn't exist in a
+# container. Its profiles also accept passwords that are encrypted with its built-in key.
+encrypt_password() {
+  local key
+  key="$(printf %s KYANINYLhijklmnopqrstuvw | od -An -tx1 | tr -d ' \n')"
+  printf '%s' "$1" | openssl enc -des-ede3 -K "$key" -nosalt | base64 -w0
+}
+
+step "Packaging $src"
+mkdir -p "$(dirname "$profiles")"
+[ ! -f "$profiles" ] || mv "$profiles" "$work/profiles.xml"
+(
+  umask 077
+  cat > "$profiles" <<XML
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<profiles active="tizen-build" version="3.1">
+<profile name="tizen-build">
+<profileitem ca="" distributor="0" key="$(xml_escape "$author_cert")" password="$(encrypt_password "$TIZEN_AUTHOR_PASSWORD")" rootca=""/>
+<profileitem ca="$(xml_escape "$distributor_ca")" distributor="1" key="$(xml_escape "$distributor_cert")" password="$(encrypt_password "$TIZEN_DISTRIBUTOR_PASSWORD")" rootca=""/>
+<profileitem ca="" distributor="2" key="" password="" rootca=""/>
+</profile>
+</profiles>
+XML
+)
+
+# Source files of the project, if the app is in the root folder
+excludes=()
+if [ "$src" = "$project" ]; then
+  excludes=(-e "node_modules/*" -e ".git/*" -e ".github/*")
+fi
+tizen build-web -out "$work/app" ${excludes[@]+"${excludes[@]}"} -- "$src"
+# The CLI doesn't ask for passwords with stdin from /dev/null, it fails
+tizen package -t wgt -s tizen-build -- "$work/app" < /dev/null
+
+mapfile -t packages < <(find "$work/app" -maxdepth 1 -name '*.wgt' -type f)
+[ ${#packages[@]} -eq 1 ] || fail "tizen package created no .wgt file" \
+  "See the log in $TIZEN_SDK_DATA/cli/logs/cli.log"
+
+# --- Verify and finish ------------------------------------------------------------------
+
+step "Verifying the signatures"
+mkdir "$work/verify"
+unzip -q "${packages[0]}" -d "$work/verify"
+for signature in author-signature.xml signature1.xml; do
+  [ -f "$work/verify/$signature" ] || fail "The package has no $signature"
+  (cd "$work/verify" && xmlsec1 --verify --insecure --enabled-reference-uris empty,same-doc,local,remote \
+    "$signature" > /dev/null 2>&1) || fail "The signature $signature of the package is not valid"
+  echo "$signature: OK"
+done
+
+mkdir -p "$output"
+wgt="$output/$(basename "${packages[0]}")"
+if [ -d "$wgt" ]; then fail "$wgt is a folder"; fi
+mv -f "${packages[0]}" "$wgt"
+created+=("$wgt")
+
+step "Done"
+printf '%s (%s)\n' "$wgt" "$(du -h "$wgt" | cut -f1)"
+if $test_certificate; then
+  warn "The package is signed with a throwaway test certificate. Samsung TVs don't install it."
+fi
