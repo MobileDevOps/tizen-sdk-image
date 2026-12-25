@@ -22,4 +22,6 @@ Include:
 
 `tizen-build` handles signing certificates and their passwords. Reports about leaks of certificates or passwords, for example into logs, image layers or the built packages, are especially welcome.
 
+The Tizen SDK comes with its own Java 8 and Java libraries, some of them old versions with known vulnerabilities. The image can't update them. They only run during the build, on your own source code.
+
 Vulnerabilities in the Tizen SDK belong to Samsung and the Tizen project. Report them through the [Samsung Developers forum](https://forum.developer.samsung.com).

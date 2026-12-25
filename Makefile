@@ -4,15 +4,19 @@ CHROME ?= /Applications/Google Chrome.app/Contents/MacOS/Google Chrome
 # Tizen SDK version of the Dockerfile
 SDK_VERSION := $(shell sed -n 's/^ENV TIZEN_SDK_VERSION="\(.*\)"/\1/p' Dockerfile)
 
-# The Git tag of a release has to be the Tizen SDK version
+# The Git tag of a release has to be the Tizen SDK version, or the SDK version and a number
+# for a new image with the same SDK, for example 10.0-1
 release-check:
-	@test "$(IMAGE_TAG)" = "$(SDK_VERSION)" || \
-		{ echo "The Git tag $(IMAGE_TAG) has to be the Tizen SDK version $(SDK_VERSION)"; exit 1; }
+	@case "$(IMAGE_TAG)" in $(SDK_VERSION) | $(SDK_VERSION)-[0-9]*) ;; \
+		*) echo "The Git tag $(IMAGE_TAG) has to be the Tizen SDK version $(SDK_VERSION) or $(SDK_VERSION)-<number>"; exit 1 ;; esac
 
-# The Tizen SDK exists for x86_64 only
-release: release-check
-	docker buildx build --platform linux/amd64 \
-		-t $(IMAGE):latest -t $(IMAGE):$(SDK_VERSION) --push .
+# Publishes the image that make test built and tested. The Tizen SDK exists for x86_64 only.
+release: release-check test
+	docker tag $(IMAGE) $(IMAGE):$(IMAGE_TAG)
+	docker tag $(IMAGE) $(IMAGE):$(SDK_VERSION)
+	docker push $(IMAGE):$(IMAGE_TAG)
+	docker push $(IMAGE):$(SDK_VERSION)
+	docker push $(IMAGE):latest
 
 build:
 	docker build --platform linux/amd64 --load -t $(IMAGE) .

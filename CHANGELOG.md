@@ -15,6 +15,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). The versions
 - Node.js 26.15.1 with npm, and Yarn and pnpm via Corepack 0.37.0
 - `tizen-build` command that installs the dependencies, builds web framework apps, packages the app into a `.wgt` file, signs it with certificates from environment variables and verifies the signatures
 - `tizen-build --test-certificate` to sign with a throwaway certificate
+- The install scripts of dependencies and the build command don't get the certificates and passwords in their environment
 
 [Unreleased]: https://github.com/MobileDevOps/tizen-sdk-image/compare/10.0...HEAD
 [10.0]: https://github.com/MobileDevOps/tizen-sdk-image/releases/tag/10.0

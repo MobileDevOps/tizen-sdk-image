@@ -62,6 +62,16 @@ while [ $# -gt 0 ]; do
   shift
 done
 
+if ! $build && [ -n "$build_cmd" ]; then fail "--build-cmd and --skip-build can't be used together"; fi
+
+# Child processes, like the install scripts of npm packages and the build command, don't
+# get the certificates and passwords in their environment. OpenSSL reads the passwords from
+# stdin, so that they don't show up in the process list either.
+secrets=(TIZEN_AUTHOR_CERT_BASE64 TIZEN_AUTHOR_PASSWORD TIZEN_DISTRIBUTOR_CERT_BASE64 TIZEN_DISTRIBUTOR_PASSWORD)
+for secret in "${secrets[@]}"; do
+  if [ -n "${!secret+set}" ]; then export -n "${secret?}"; fi
+done
+
 : "${TIZEN_SDK_HOME:?TIZEN_SDK_HOME is not set}"
 : "${TIZEN_SDK_DATA:?TIZEN_SDK_DATA is not set}"
 project="$PWD"
@@ -69,13 +79,16 @@ output="$(realpath -m "${output:-$project}")"
 work="$(mktemp -d)"
 profiles="$TIZEN_SDK_DATA/profile/profiles.xml"
 created=()
+profile_swapped=false
 
 finish() {
   local status=$?
   # The profile contains the encrypted passwords of the certificates. Restore the profiles
   # of the user, if there were any.
-  rm -f "$profiles"
-  [ ! -f "$work/profiles.xml" ] || mv "$work/profiles.xml" "$profiles"
+  if $profile_swapped; then
+    rm -f "$profiles"
+    [ ! -f "$work/profiles.xml" ] || mv "$work/profiles.xml" "$profiles"
+  fi
   rm -rf "$work"
   # The container runs as root. Give the created files to the owner of the project, so
   # that they can be changed and deleted on a Linux host.
@@ -94,7 +107,9 @@ trap finish EXIT
 # Writes a certificate from a path or base64 variable to a file and prints its path
 certificate_file() {
   local name="$1" path_var="TIZEN_$1_CERT" base64_var="TIZEN_$1_CERT_BASE64"
-  if [ -n "${!base64_var:-}" ]; then
+  if [ -n "${!base64_var:-}" ] && [ -n "${!path_var:-}" ]; then
+    fail "$path_var and $base64_var can't be used together"
+  elif [ -n "${!base64_var:-}" ]; then
     local file
     file="$work/$(echo "$name" | tr '[:upper:]' '[:lower:]').p12"
     printf '%s' "${!base64_var}" | base64 -d > "$file" 2> /dev/null \
@@ -106,13 +121,12 @@ certificate_file() {
   fi
 }
 
-# Fails if the password doesn't open the .p12 file. OpenSSL reads the password from the
-# environment, so that it doesn't show up in the process list.
+# Fails if the password doesn't open the .p12 file
 check_password() {
   local file="$1" password_var="$2"
   [ -n "${!password_var:-}" ] || fail "$password_var is not set" "It is the password of $file."
-  openssl pkcs12 -in "$file" -passin "env:$password_var" -noout 2> /dev/null \
-    || openssl pkcs12 -legacy -in "$file" -passin "env:$password_var" -noout 2> /dev/null \
+  printf '%s\n' "${!password_var}" | openssl pkcs12 -in "$file" -passin stdin -noout 2> /dev/null \
+    || printf '%s\n' "${!password_var}" | openssl pkcs12 -legacy -in "$file" -passin stdin -noout 2> /dev/null \
     || fail "$password_var doesn't open $file" "Check the password, and that the file is a .p12 certificate with a private key."
 }
 
@@ -120,7 +134,6 @@ check_password() {
 # does. OpenSSL instead of "tizen certificate", whose certificates end on 2027-01-01.
 create_test_certificate() {
   local ca_dir="$TIZEN_SDK_HOME/tools/certificate-generator/certificates/developer"
-  local ca_password
   local ca_password error="Can't create the test certificate with the CA in $ca_dir"
   # conf.ini has Windows line endings
   ca_password="$(sed -n 's/^PASSWD_OF_ISSUER_FOR_DEV=//p' "$ca_dir/conf.ini" | tr -d '\r')"
@@ -130,11 +143,10 @@ create_test_certificate() {
     -CA "$ca_dir/tizen-developer-ca.cer" -CAkey "$ca_dir/tizen-developer-ca-privatekey.pem" \
     -passin "pass:$ca_password" -out "$work/test.crt" 2> /dev/null || fail "$error"
   TIZEN_AUTHOR_PASSWORD="$(openssl rand -hex 16)"
-  export TIZEN_AUTHOR_PASSWORD
   # 3DES instead of AES, because the Java 8 of the SDK can't read AES encrypted .p12 files
-  openssl pkcs12 -export -in "$work/test.crt" -inkey "$work/test.key" \
+  printf '%s\n' "$TIZEN_AUTHOR_PASSWORD" | openssl pkcs12 -export -in "$work/test.crt" -inkey "$work/test.key" \
     -certfile "$ca_dir/tizen-developer-ca.cer" -name author -out "$work/author.p12" \
-    -passout env:TIZEN_AUTHOR_PASSWORD -certpbe PBE-SHA1-3DES -keypbe PBE-SHA1-3DES -macalg sha1 || fail "$error"
+    -passout stdin -certpbe PBE-SHA1-3DES -keypbe PBE-SHA1-3DES -macalg sha1 || fail "$error"
 }
 
 if $test_certificate; then
@@ -156,6 +168,10 @@ distributor_ca=""
 if [ -n "$distributor_cert" ]; then
   check_password "$distributor_cert" TIZEN_DISTRIBUTOR_PASSWORD
 else
+  [ -z "${TIZEN_DISTRIBUTOR_PASSWORD:-}" ] || warn "TIZEN_DISTRIBUTOR_PASSWORD is set, but no distributor certificate"
+  if ! $test_certificate; then
+    warn "No distributor certificate, signing with the public Tizen distributor certificate. Samsung TVs need the Samsung distributor certificate."
+  fi
   # The public Tizen distributor certificate, the default of "tizen security-profiles add"
   distributor_dir="$TIZEN_SDK_HOME/tools/certificate-generator/certificates/distributor"
   distributor_cert="$distributor_dir/tizen-distributor-signer.p12"
@@ -201,9 +217,11 @@ if [ -f package.json ]; then
   fi
 fi
 
+built=false
 if $build && [ -n "$build_cmd" ]; then
   step "Building the app with: $build_cmd"
   bash -c "$build_cmd"
+  built=true
 fi
 
 # --- Find the app -----------------------------------------------------------------------
@@ -217,9 +235,15 @@ else
   for folder in dist build out www .; do
     if is_tizen_app "$folder"; then src="$folder"; break; fi
   done
+  # After a build, a config.xml outside of the build output is the source, not the app
+  if [ -z "$src" ] && $built; then
+    fail "The build output has no Tizen config.xml" \
+      "tizen-build looks for it in dist, build, out, www and the current folder. Let the build" \
+      "copy it into its output, for example from the public folder, or choose the folder with --src."
+  fi
   if [ -z "$src" ]; then
-    mapfile -t found < <(find . -name node_modules -prune -o -name .git -prune -o -name .buildResult -prune -o \
-      -maxdepth 4 -name config.xml -type f -exec grep -l 'tizen.org/ns/widgets' {} + 2> /dev/null | sort)
+    mapfile -t found < <(find . -maxdepth 4 \( -name node_modules -o -name .git -o -name .buildResult \) -prune -o \
+      -name config.xml -type f -exec grep -l 'tizen.org/ns/widgets' {} + 2> /dev/null | sort)
     case ${#found[@]} in
       0) fail "No Tizen config.xml in $project" \
         "Run tizen-build in the root folder of your Tizen web app. With docker run, mount it with" \
@@ -247,6 +271,7 @@ encrypt_password() {
 step "Packaging $src"
 mkdir -p "$(dirname "$profiles")"
 [ ! -f "$profiles" ] || mv "$profiles" "$work/profiles.xml"
+profile_swapped=true
 (
   umask 077
   cat > "$profiles" <<XML
@@ -261,10 +286,11 @@ mkdir -p "$(dirname "$profiles")"
 XML
 )
 
-# Source files of the project, if the app is in the root folder
+# Files of the project that don't belong into the app, if the app is in the root folder:
+# dependencies, dotfiles like .git and .env, and the files of the package managers
 excludes=()
 if [ "$src" = "$project" ]; then
-  excludes=(-e "node_modules/*" -e ".git/*" -e ".github/*")
+  excludes=(-e "node_modules/*" -e ".*" -e "*/.*" -e package.json -e package-lock.json -e yarn.lock -e pnpm-lock.yaml)
 fi
 tizen build-web -out "$work/app" ${excludes[@]+"${excludes[@]}"} -- "$src"
 # The CLI doesn't ask for passwords with stdin from /dev/null, it fails

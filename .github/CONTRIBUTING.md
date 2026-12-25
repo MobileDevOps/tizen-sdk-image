@@ -27,4 +27,4 @@ You need Docker, `make` and [ShellCheck](https://www.shellcheck.net). The image 
 
 ## Release
 
-Maintainers push a Git tag with the Tizen SDK version, for example `10.0`. The release workflow checks that the tag matches the Dockerfile, and publishes the image with this tag and as `latest` to Docker Hub.
+Maintainers push a Git tag with the Tizen SDK version, for example `10.0`. For a new image with the same SDK, the tag gets a number: `10.0-1`, `10.0-2`. The release workflow checks that the tag matches the Dockerfile, builds and tests the image, publishes it with the tag, the SDK version and `latest` to Docker Hub, and creates the GitHub release.

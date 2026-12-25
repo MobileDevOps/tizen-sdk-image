@@ -39,7 +39,7 @@ The second `-v` keeps the `node_modules` folder of the container in a temporary 
 
 1. Installs the dependencies from your lock file with npm, Yarn or pnpm, if your app has a `package.json`
 2. Runs the `build` script of your `package.json`, or the command of `--build-cmd`
-3. Finds the app with the Tizen `config.xml`: the first of `dist`, `build`, `out`, `www` and the current folder. Web framework apps keep their `config.xml` in `public`, so that the build copies it into its output folder.
+3. Finds the app with the Tizen `config.xml`: the first of `dist`, `build`, `out`, `www` and the current folder. Web framework apps keep their `config.xml` in `public`, so that the build copies it into its output folder. Without a build, `tizen-build` also looks into subfolders.
 4. Packages the app with `tizen build-web` and `tizen package`, and signs it with your certificates
 5. Verifies both signatures of the `.wgt` file
 
@@ -52,7 +52,7 @@ The second `-v` keeps the `node_modules` folder of the container in a temporary 
 | `--output <folder>` | Folder for the `.wgt` file, by default the current folder |
 | `--test-certificate` | Signs with a throwaway author certificate |
 
-When the app is in the root folder of your project, the package doesn't contain `node_modules`, `.git` and `.github`.
+When the app is in the root folder of your project, the package doesn't contain `node_modules`, dotfiles like `.git` or `.env`, `package.json` and the lock files.
 
 You can also run every step yourself. `node`, `npm`, `yarn`, `pnpm` and `tizen` work as usual in the image.
 
@@ -78,7 +78,7 @@ Samsung TVs only install packages that are signed with **Samsung certificates**.
 
 The image can't create Samsung certificates, because Samsung requires a login in the browser for it.
 
-Don't put the passwords on the command line: pass them as environment variables of your CI. `tizen-build` keeps them out of process lists and logs, and removes its signing profile after the build.
+Don't put the passwords on the command line: pass them as environment variables of your CI. `tizen-build` keeps them out of process lists and logs, and removes its signing profile after the build. The install scripts of your dependencies and your build command don't get them in their environment. They run as the same user, though. To keep the certificates away from your dependencies completely, build in one CI step without the variables, and sign in a second step with `tizen-build --skip-build`.
 
 ## What's inside
 
@@ -99,7 +99,7 @@ The image comes from the Web CLI installer of Samsung, with checksum, and doesn'
 
 ### Tags
 
-[Image tags](https://hub.docker.com/r/mobiledevops/tizen-sdk-image/tags) follow the Tizen SDK version. `latest` points to the most recent release. Use the version tag in your CI, so that a new release doesn't change your build.
+[Image tags](https://hub.docker.com/r/mobiledevops/tizen-sdk-image/tags) follow the Tizen SDK version, for example `10.0`. A new image with the same SDK, for example with a newer Node.js, gets a number: `10.0-1`, and moves the `10.0` tag. `latest` points to the most recent release. Use a version tag in your CI, so that a new release doesn't change your build.
 
 ## Use it in your CI
 
@@ -194,6 +194,7 @@ On an arm64 machine, Docker has to emulate x86_64, which makes the build slower:
 
 | Message | Solution |
 |---|---|
+| `The build output has no Tizen config.xml` | Let your build copy `config.xml` into its output folder, for example from `public`, or choose the folder with `--src` |
 | `No Tizen config.xml in …` | Run `tizen-build` in the root folder of your app. Web framework apps need a `config.xml` in the build output, for example in `public`. Or choose the folder with `--src`. |
 | `More than one Tizen config.xml` | Choose the app with `--src` |
 | `No author certificate` | Set `TIZEN_AUTHOR_CERT` or `TIZEN_AUTHOR_CERT_BASE64`, or use `--test-certificate` |
@@ -212,7 +213,7 @@ On an arm64 machine, Docker has to emulate x86_64, which makes the build slower:
 | `make run` | Opens a shell in the image |
 | `make social-preview` | Renders the [image](docs/images/social-preview.html) at the top of this page with Google Chrome |
 
-Every pull request builds and tests the image. Pushing a Git tag with the Tizen SDK version publishes the image to Docker Hub.
+Every pull request builds and tests the image. Pushing a Git tag with the Tizen SDK version tests the image again and publishes it to Docker Hub.
 
 Contributions are welcome. Please read the [contributing guide](.github/CONTRIBUTING.md) and the [code of conduct](.github/CODE_OF_CONDUCT.md) first. The [changelog](CHANGELOG.md) lists all changes.
 

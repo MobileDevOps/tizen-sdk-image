@@ -36,7 +36,7 @@ verify_package() {
   for file in author-signature.xml signature1.xml "$@"; do
     test -f "/tmp/verify/$file"
   done
-  if [ -n "$(find /tmp/verify -path '*node_modules*' -o -name package.json)" ]; then
+  if [ -n "$(find /tmp/verify -path '*node_modules*' -o -name package.json -o -name '.env' -o -name '.git')" ]; then
     echo "$wgt contains source files of the project" >&2
     exit 1
   fi
@@ -62,6 +62,10 @@ fingerprint() { openssl x509 -noout -fingerprint -sha256 "$@"; }
 # --- A plain web app with a throwaway certificate, in a folder of another user ----------
 
 create_app "$HOME/app/plain"
+# Project files that must not end up in the package
+echo '{ "name": "plain-sample", "private": true }' > "$HOME/app/plain/package.json"
+echo 'API_KEY=secret' > "$HOME/app/plain/.env"
+mkdir -p "$HOME/app/plain/.git" && echo 'ref: refs/heads/main' > "$HOME/app/plain/.git/HEAD"
 chown -R 1234:1234 "$HOME/app/plain"
 cd "$HOME/app/plain"
 # GitHub Actions sets another HOME in job containers
@@ -74,8 +78,7 @@ if [ -n "$(find . -user 0)" ]; then
 fi
 
 # Containers can also run as another user than root
-setpriv --reuid=1234 --regid=1234 --clear-groups env HOME=/tmp/user-home \
-  tizen-build --test-certificate --output user
+setpriv --reuid=1234 --regid=1234 --clear-groups tizen-build --test-certificate --skip-install --output user
 verify_package user/Sample.wgt config.xml index.html
 
 # --- A web framework app with npm, a build script and its own certificates --------------
@@ -96,6 +99,10 @@ JSON
 # The way frameworks like React and Vue build: public files and the bundle go into dist
 cat > build.js <<'JS'
 const fs = require("fs");
+// Install scripts and builds must not see the certificates and passwords
+if (Object.keys(process.env).some((name) => /^TIZEN_.*(PASSWORD|BASE64)$/.test(name))) {
+  throw new Error("The build can read the signing secrets");
+}
 fs.rmSync("dist", { recursive: true, force: true });
 fs.cpSync("public", "dist", { recursive: true });
 fs.copyFileSync("src/app.js", "dist/app.js");
@@ -130,7 +137,8 @@ if grep -q tizen-build "$TIZEN_SDK_DATA/profile/profiles.xml"; then
 fi
 
 # Another build command, without installing the dependencies again
-tizen-build --skip-install --build-cmd "node build.js && echo extra > dist/extra.txt" --output out
+# shellcheck disable=SC2016 # the build command expands the variable
+tizen-build --skip-install --build-cmd 'test -z "${TIZEN_AUTHOR_PASSWORD:-}" && node build.js && echo extra > dist/extra.txt' --output out
 verify_package out/Sample.wgt extra.txt
 
 # --- Wrong input has to fail with a clear message ---------------------------------------
@@ -142,12 +150,16 @@ expect_failure() {
     echo "tizen-build $* didn't fail" >&2
     exit 1
   fi
-  grep -F "$message" /tmp/wrong.log
+  grep -F -- "$message" /tmp/wrong.log
 }
 
 TIZEN_AUTHOR_PASSWORD=wrong expect_failure "TIZEN_AUTHOR_PASSWORD doesn't open" --skip-build
 TIZEN_DISTRIBUTOR_CERT=/tmp/missing.p12 expect_failure "TIZEN_DISTRIBUTOR_CERT points to a missing file" --skip-build
 expect_failure "No Tizen config.xml in dist" --skip-build --src dist/missing
+# Without config.xml in the build output, tizen-build must not package the sources in public
+expect_failure "The build output has no Tizen config.xml" --skip-install --build-cmd "rm -rf dist"
+TIZEN_AUTHOR_CERT=/tmp/author.p12 expect_failure "TIZEN_AUTHOR_CERT and TIZEN_AUTHOR_CERT_BASE64 can't be used together" --skip-build
+expect_failure "--build-cmd and --skip-build can't be used together" --skip-build --build-cmd "true"
 unset TIZEN_AUTHOR_CERT_BASE64
 expect_failure "No author certificate" --skip-build
 expect_failure "Unknown option: --wrong" --wrong
@@ -161,4 +173,10 @@ fi
 mkdir -p "$HOME/app/empty"
 cd "$HOME/app/empty"
 expect_failure "No Tizen config.xml in" --test-certificate
+create_app first
+create_app second
+expect_failure "More than one Tizen config.xml" --test-certificate
+
+# Failed builds keep the signing profiles of the SDK
+test -f "$TIZEN_SDK_DATA/profile/profiles.xml"
 echo "Sample apps built and signed successfully"

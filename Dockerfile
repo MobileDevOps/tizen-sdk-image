@@ -28,8 +28,10 @@ ENV TIZEN_SDK_DATA="/opt/tizen/tizen-studio-data"
 ENV PATH="$TIZEN_SDK_HOME/tools/ide/bin:$TIZEN_SDK_HOME/tools:$PATH"
 
 # zip for the SDK installer, openssl and xmlsec1 for the certificates and signatures, and
-# g++, make and python3 for npm packages with native code
+# g++, make and python3 for npm packages with native code. The upgrade brings the security
+# fixes that came after the base image.
 RUN apt-get -qq update \
+    && apt-get -qqy upgrade \
     && apt-get -qqy --no-install-recommends install \
     ca-certificates \
     curl \
@@ -64,7 +66,6 @@ RUN curl -fsSL "https://nodejs.org/dist/v$NODE_VERSION/node-v$NODE_VERSION-linux
 RUN useradd --home-dir /opt/tizen --create-home tizen \
     && curl -fsSL "https://download.tizen.org/sdk/Installer/tizen-sdk_$TIZEN_SDK_VERSION/web-cli_Tizen_SDK_${TIZEN_SDK_VERSION}_ubuntu-64.bin" > /tmp/tizen.bin \
     && echo "$TIZEN_SDK_CHECKSUM /tmp/tizen.bin" | sha256sum -c \
-    && chmod +r /tmp/tizen.bin \
     && cd /opt/tizen \
     && runuser -u tizen -- env HOME=/opt/tizen bash /tmp/tizen.bin --accept-license "$TIZEN_SDK_HOME" \
     && rm -rf /tmp/tizen.bin /opt/tizen/.package-manager /opt/tizen/.bashrc /opt/tizen/.profile /opt/tizen/.bash_logout \
@@ -78,5 +79,8 @@ RUN useradd --home-dir /opt/tizen --create-home tizen \
 # Builds and signs the web app in the current folder, see tizen-build --help
 COPY bin/tizen-build /usr/local/bin/tizen-build
 
+# Every user can write $HOME, for the caches of npm and Corepack in containers that don't
+# run as root
 ENV HOME="/home/mobiledevops"
+RUN mkdir -p "$HOME/app" && chmod 1777 "$HOME" "$HOME/app"
 WORKDIR $HOME/app
